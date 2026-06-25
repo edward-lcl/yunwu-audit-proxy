@@ -1,0 +1,31 @@
+{
+  "name": "yunwu-audit-proxy",
+  "version": "0.1.0",
+  "description": "Transparent audit proxy for Anthropic/OpenAI-compatible model reseller APIs.",
+  "files": [
+    "src/",
+    "scripts/",
+    "README.md",
+    "LICENSE",
+    ".env.example"
+  ],
+  "bin": {
+    "yunwu-audit-proxy": "src/server.js"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "smoke": "node scripts/smoke-test.js",
+    "check": "node --check src/server.js && node --check scripts/smoke-test.js"
+  },
+  "keywords": [
+    "anthropic",
+    "claude",
+    "proxy",
+    "audit",
+    "yunwu"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}
