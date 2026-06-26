@@ -3,10 +3,22 @@
 
 const http = require('node:http');
 const https = require('node:https');
-const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { URL } = require('node:url');
+const {
+  appendAudit,
+  assessEvidence,
+  collectModelFields,
+  extractProviderRequestId,
+  nowIso,
+  parseSseFrame,
+  parseSseFrames,
+  pickModelFromRequest,
+  pickModelsFromJson,
+  redactHeaders,
+  sha256
+} = require('./audit');
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -17,15 +29,6 @@ const HOP_BY_HOP_HEADERS = new Set([
   'trailer',
   'transfer-encoding',
   'upgrade'
-]);
-
-const SENSITIVE_HEADERS = new Set([
-  'authorization',
-  'x-api-key',
-  'api-key',
-  'cookie',
-  'set-cookie',
-  'x-proxy-auth'
 ]);
 
 function parseArgs(argv) {
@@ -76,47 +79,6 @@ function loadConfig() {
   };
 }
 
-function sha256(buf) {
-  return crypto.createHash('sha256').update(buf).digest('hex');
-}
-
-function nowIso() {
-  return new Date().toISOString();
-}
-
-function safeJsonParse(text) {
-  try { return JSON.parse(text); } catch { return null; }
-}
-
-function pickModelFromRequest(reqUrl, body) {
-  const parsed = safeJsonParse(body.toString('utf8'));
-  if (!parsed || typeof parsed !== 'object') return null;
-  if (typeof parsed.model === 'string') return parsed.model;
-  if (parsed.body && typeof parsed.body.model === 'string') return parsed.body.model;
-  if (reqUrl.includes('/responses') && typeof parsed.model === 'string') return parsed.model;
-  return null;
-}
-
-function pickModelsFromJson(body) {
-  const text = body.toString('utf8');
-  const parsed = safeJsonParse(text);
-  const models = new Set();
-  if (!parsed || typeof parsed !== 'object') return [];
-  collectModelFields(parsed, models, 0);
-  return Array.from(models);
-}
-
-function collectModelFields(value, models, depth) {
-  if (depth > 8 || !value || typeof value !== 'object') return;
-  if (typeof value.model === 'string') models.add(value.model);
-  if (value.message && typeof value.message.model === 'string') models.add(value.message.model);
-  if (Array.isArray(value)) {
-    for (const item of value) collectModelFields(item, models, depth + 1);
-  } else {
-    for (const item of Object.values(value)) collectModelFields(item, models, depth + 1);
-  }
-}
-
 function buildTargetUrl(base, incomingUrl) {
   const target = new URL(base.toString());
   const incoming = new URL(incomingUrl, 'http://local');
@@ -125,15 +87,6 @@ function buildTargetUrl(base, incomingUrl) {
   target.pathname = [basePath, incomingPath].filter(Boolean).join('/');
   target.search = incoming.search;
   return target;
-}
-
-function redactHeaders(headers) {
-  const redacted = {};
-  for (const [key, value] of Object.entries(headers || {})) {
-    const lk = key.toLowerCase();
-    redacted[key] = SENSITIVE_HEADERS.has(lk) ? '[redacted]' : value;
-  }
-  return redacted;
 }
 
 function makeForwardHeaders(incomingHeaders, target, config, bodyLength) {
@@ -180,59 +133,11 @@ function isSse(headers) {
   return String(headers['content-type'] || '').toLowerCase().includes('text/event-stream');
 }
 
-function extractAnthropicRequestId(headers) {
-  return headers['request-id'] || headers['x-request-id'] || headers['anthropic-request-id'] || null;
-}
-
-function classifyEvidence(requestedModel, responseModels, responseHeaders) {
-  const models = responseModels.filter(Boolean);
-  const anyOpus = models.some(m => /opus/i.test(m));
-  const requestedOpus = requestedModel ? /opus/i.test(requestedModel) : false;
-  const requestId = extractAnthropicRequestId(responseHeaders);
-  const hasAnthropicLikeRequestId = typeof requestId === 'string' && /^req_[A-Za-z0-9]+/.test(requestId);
-
-  if (anyOpus && hasAnthropicLikeRequestId) return 'claimed_opus_with_anthropic_like_request_id';
-  if (anyOpus) return 'claimed_opus_no_anthropic_like_request_id';
-  if (requestedOpus && models.length === 0) return 'requested_opus_no_model_returned';
-  if (requestedOpus) return 'requested_opus_but_response_claims_other_model';
-  return 'not_opus_claim';
-}
-
-function appendAudit(config, record) {
-  fs.mkdirSync(config.logDir, { recursive: true });
-  const day = new Date().toISOString().slice(0, 10);
-  const file = path.join(config.logDir, `audit-${day}.jsonl`);
-  fs.appendFileSync(file, `${JSON.stringify(record)}\n`);
-}
-
 function makeCapture(config, buf) {
   if (!config.captureBody) return undefined;
   const text = buf.toString('utf8');
   if (Buffer.byteLength(text) <= config.captureLimitBytes) return text;
   return text.slice(0, config.captureLimitBytes) + `\n...[truncated at ${config.captureLimitBytes} bytes]`;
-}
-
-function parseSseFrames(state, chunk, onJson) {
-  state.buffer += chunk;
-  let idx;
-  while ((idx = state.buffer.indexOf('\n\n')) >= 0) {
-    const frame = state.buffer.slice(0, idx);
-    state.buffer = state.buffer.slice(idx + 2);
-    parseSseFrame(frame, onJson);
-  }
-}
-
-function parseSseFrame(frame, onJson) {
-  const dataLines = [];
-  for (const rawLine of frame.split(/\r?\n/)) {
-    if (!rawLine.startsWith('data:')) continue;
-    const data = rawLine.slice(5).trimStart();
-    if (data === '[DONE]') continue;
-    dataLines.push(data);
-  }
-  if (!dataLines.length) return;
-  const parsed = safeJsonParse(dataLines.join('\n'));
-  if (parsed) onJson(parsed);
 }
 
 function startServer(config) {
@@ -306,7 +211,7 @@ function forwardRequest(config, req, res, requestId, requestBody, startedAt) {
   }, upstreamRes => {
     audit.statusCode = upstreamRes.statusCode;
     audit.responseHeaders = redactHeaders(upstreamRes.headers);
-    audit.upstreamRequestId = extractAnthropicRequestId(upstreamRes.headers);
+    audit.upstreamRequestId = extractProviderRequestId(upstreamRes.headers);
 
     const responseHeaders = makeResponseHeaders(upstreamRes.headers);
 
@@ -335,14 +240,31 @@ function forwardRequest(config, req, res, requestId, requestBody, startedAt) {
 
 function finishAudit(config, audit, startedAt) {
   audit.latencyMs = Date.now() - startedAt;
-  audit.evidence = classifyEvidence(audit.requestedModel, audit.responseModels || [], audit.responseHeaders || {});
-  appendAudit(config, audit);
+  const assessment = assessEvidence({
+    requestedModel: audit.requestedModel,
+    responseModels: audit.responseModels || [],
+    responseHeaders: audit.responseHeaders || {},
+    statusCode: audit.statusCode,
+    routeKind: inferRouteKind(audit.path, audit.responseHeaders)
+  });
+  audit.evidence = assessment.label;
+  audit.evidenceScore = assessment.score;
+  audit.evidenceSignals = assessment.signals;
+  audit.evidenceWarnings = assessment.warnings;
+  const chained = appendAudit(config, audit);
 
   const returned = audit.responseModels && audit.responseModels.length
     ? audit.responseModels.join(',')
     : '-';
   console.log(`[${audit.id}] ${audit.method} ${audit.path} ${audit.statusCode} ` +
-    `requested=${audit.requestedModel || '-'} returned=${returned} evidence=${audit.evidence} ${audit.latencyMs}ms`);
+    `requested=${audit.requestedModel || '-'} returned=${returned} evidence=${audit.evidence} score=${audit.evidenceScore} hash=${chained.recordHash.slice(0, 12)} ${audit.latencyMs}ms`);
+}
+
+function inferRouteKind(reqPath, responseHeaders = {}) {
+  if (reqPath.includes('/chat/completions')) return 'openai_chat';
+  if (reqPath.includes('/messages') && isSse(responseHeaders)) return 'anthropic_stream';
+  if (reqPath.includes('/messages')) return 'anthropic_json';
+  return 'unknown';
 }
 
 function handleBuffered(config, res, upstreamRes, responseHeaders, audit, startedAt) {
@@ -400,9 +322,11 @@ if (require.main === module) {
 }
 
 module.exports = {
+  appendAudit,
+  assessEvidence,
   buildTargetUrl,
-  classifyEvidence,
   collectModelFields,
+  extractProviderRequestId,
   pickModelFromRequest,
   pickModelsFromJson,
   parseSseFrame
