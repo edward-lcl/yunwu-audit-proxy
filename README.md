@@ -8,6 +8,11 @@ It is designed to answer a narrow question:
 
 It does **not** prove the reseller actually used Anthropic Opus. A reseller can spoof JSON fields, headers, and streaming events. This proxy gives you inspectable logs and catches obvious mismatches; it is not cryptographic attestation.
 
+## Modes
+
+- **Proxy mode:** forward your agent traffic through the local proxy and record tamper-evident JSONL audit logs.
+- **Probe mode:** send a small test battery through the proxy or reseller endpoint and generate JSON + HTML reports with scores and warnings.
+
 ## What It Logs
 
 For every request:
@@ -20,6 +25,8 @@ For every request:
 - response headers with auth/cookie values redacted
 - `request-id` / `x-request-id` if present
 - SHA-256 hashes of request and response bodies
+- hash-chain fields: `prevRecordHash` and `recordHash`
+- evidence score and scoring signals/warnings
 - a simple evidence label:
   - `claimed_opus_with_anthropic_like_request_id`
   - `claimed_opus_no_anthropic_like_request_id`
@@ -28,6 +35,8 @@ For every request:
   - `not_opus_claim`
 
 Logs are JSONL files in `./logs/audit-YYYY-MM-DD.jsonl`.
+
+The hash chain state is kept in `./logs/.audit-chain-state.json`. Deleting or editing log lines will not be impossible, but it will be detectable if you compare the chain fields.
 
 ## Install
 
@@ -150,6 +159,55 @@ Health:
 curl -s http://127.0.0.1:18808/health | jq .
 ```
 
+## Probe Report
+
+Start the proxy first:
+
+```bash
+export UPSTREAM_BASE_URL="https://RESELLER_API_HOST_OR_PREFIX"
+export UPSTREAM_API_KEY="sk-..." # optional if your agent/probe passes auth through
+npm start
+```
+
+In another terminal:
+
+```bash
+export PROBE_BASE_URL="http://127.0.0.1:18808"
+export PROBE_MODEL="claude-opus-4-8"
+npm run probe
+```
+
+The probe suite sends:
+
+- Anthropic Messages JSON request
+- Anthropic Messages streaming request
+- OpenAI-compatible chat JSON request
+- OpenAI-compatible chat streaming request
+- invalid-model error-shape request
+
+Reports are written to `./reports/`:
+
+```text
+reports/probe-<timestamp>.json
+reports/probe-<timestamp>.html
+```
+
+The HTML report is intended for sharing in a research group. It includes the requested model, returned model metadata, status codes, provider-like request IDs, scores, warnings, and the hard caveat that reseller metadata can be spoofed.
+
+Probe without the local proxy:
+
+```bash
+PROBE_BASE_URL="https://RESELLER_API_HOST_OR_PREFIX" \
+PROBE_API_KEY="sk-..." \
+npm run probe
+```
+
+If the reseller expects `x-api-key` instead of `Authorization: Bearer ...`:
+
+```bash
+PROBE_AUTH_HEADER="x-api-key" npm run probe
+```
+
 ## Body Capture
 
 By default the proxy stores body hashes, not body text. To capture previews for debugging:
@@ -169,6 +227,7 @@ Good signs:
 - Anthropic-style streaming starts with `event: message_start` and `message.model`.
 - There is a `request-id` header that looks like `req_...`.
 - Usage fields and error shapes look like the official provider.
+- Multiple independent routes produce consistent model metadata.
 
 Weak signs:
 
@@ -186,4 +245,4 @@ If the upstream is a gray-market reseller, it can fake all visible metadata or r
 npm run smoke
 ```
 
-This starts a fake local upstream and verifies JSON and streaming model extraction.
+This starts a fake local upstream and verifies JSON extraction, streaming extraction, hash-chained audit logs, and probe report generation.
